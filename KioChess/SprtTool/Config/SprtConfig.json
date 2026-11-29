@@ -12,16 +12,20 @@
   "OpeningPlies": 6,
   "OpeningMinElo": 2600,
   "OpeningMaxAbsEval": 120,
+  "OpeningSearchDepth": 2,
   "OpeningShuffleSeed": 12345,
   "Depth": 6,
-  "Concurrency": 2,
+  "Concurrency": 3,
   "Elo0": 0,
   "Elo1": 10,
   "Alpha": 0.05,
   "Beta": 0.05,
   "MaxPairs": 10000,
+  "MinPairs": 100,
   "MaxPlies": 350,
-  "AdjudicateScore": 1000,
+  "AdjudicateScore": 750,
   "AdjudicatePlies": 6,
-  "ReplyTimeoutSeconds": 300
+  "ReplyTimeoutSeconds": 300,
+  "WorkMinutes": 9,
+  "SleepMinutes": 1
 }

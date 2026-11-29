@@ -127,7 +127,7 @@ internal static class Menu
         }
 
         Console.WriteLine($"Reading {pgn.Length} file(s). Every game with both ratings >= {c.OpeningMinElo} is used; all distinct {c.OpeningPlies}-ply openings are kept. This can take a long time.");
-        int written = OpeningBuilder.Build(p.PgnDir, p.OpeningsFile, p.GamesDbFile, c.OpeningPlies, c.OpeningMinElo, c.OpeningMaxAbsEval);
+        int written = OpeningBuilder.Build(p.PgnDir, p.OpeningsFile, p.GamesDbFile, c.OpeningPlies, c.OpeningMinElo, c.OpeningMaxAbsEval, c.OpeningSearchDepth, c.OpeningShuffleSeed);
         if (written < c.OpeningCount)
             Console.WriteLine($"Only {written} openings were found, below the target of {c.OpeningCount}. Lower OpeningMinElo or raise OpeningMaxAbsEval in SprtConfig.json, then rebuild.");
     }
@@ -208,8 +208,8 @@ internal static class Menu
             return;
         }
 
-        Console.WriteLine("Press Ctrl+C to stop after the openings in progress. Progress is saved, and the next run of the same test continues from there.");
-        Console.WriteLine("Press Ctrl+C twice to quit at once; the openings in progress are replayed next time.");
+        Console.WriteLine("Press Ctrl+C to stop after the games in progress. Progress is saved, and the next run of the same test continues from there.");
+        Console.WriteLine("Press Ctrl+C twice to quit at once; the games in progress are replayed next time.");
         Console.WriteLine($"Log file: {p.LogFile}");
         _lastExitCode = Referee.Run(c, p);
     }

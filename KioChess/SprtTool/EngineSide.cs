@@ -82,7 +82,7 @@ internal static class PlayerMode
 {
     // Same factory and configured code as the app (KioChess.App StrategyProvider), without its fallback:
     // an unknown code must fail instead of testing a different search.
-    private static StrategyBase CreateStrategy(int depth, Position position)
+    internal static StrategyBase CreateStrategy(int depth, Position position)
     {
         var code = Boot.GetService<IConfigurationProvider>().GeneralConfiguration.Strategy;
         return Boot.GetService<IStrategyFactory>().GetStrategy((short)depth, position, code);
@@ -257,12 +257,25 @@ internal static class OpeningBuilder
         return record == null ? 0 : (long)record.White + record.Draw + record.Black;
     }
 
+    // Absolute score of the current position. A forced single move has no search score, so it falls back to the static evaluation.
+    private static int Judge(StrategyBase strategy)
+    {
+        if (strategy == null) return Math.Abs(EngineHost.Board.Evaluate());
+        var result = strategy.GetResult();
+        strategy.ExecuteAsyncAction();                    // same post-search calls as PlayerMode
+        strategy.ExecuteNullAsyncAction();
+        int value = result.Move == null || result.Value == int.MinValue ? EngineHost.Board.Evaluate() : result.Value;
+        return Math.Abs(value);
+    }
+
     // Scans every eligible game and keeps every distinct opening of exactly `plies` plies.
-    // Output is sorted by games.db popularity, most played first. Ties keep a shuffled order.
-    public static int Build(string dir, string output, string gamesDb, int plies, int minElo, int maxEval)
+    // Output is sorted by games.db popularity, most played first. Ties keep a shuffled order (seeded by shuffleSeed).
+    // searchDepth > 0 judges each distinct position with a search that resolves captures instead of the static evaluation.
+    public static int Build(string dir, string output, string gamesDb, int plies, int minElo, int maxEval, int searchDepth, int shuffleSeed)
     {
         EngineHost.Init();
-        var rng = new Random(12345);
+        var rng = new Random(shuffleSeed);
+        var strategy = searchDepth > 0 ? PlayerMode.CreateStrategy(searchDepth, EngineHost.Position) : null;
         var seen = new HashSet<ulong>();
         var openings = new List<(string Line, long Games)>();
         using var popularityContext = new GamesDbPopularity(gamesDb);
@@ -297,8 +310,8 @@ internal static class OpeningBuilder
                         keys.Add(EngineHost.History.GetLastMove().Key);
                         isWhite = !isWhite;
                     }
-                    int eval = Math.Abs(EngineHost.Board.Evaluate());   // White to move
-                    if (eval <= maxEval && seen.Add(EngineHost.Hash()))
+                    // Each distinct position is judged once, whether it passes or not.
+                    if (seen.Add(EngineHost.Hash()) && Judge(strategy) <= maxEval)
                         openings.Add((string.Join(' ', keys), Popularity(popularity, keys)));
                 }
                 catch { failures++; }

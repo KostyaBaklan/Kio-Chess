@@ -12,17 +12,22 @@ internal static class Referee
     private static long _win, _draw, _loss, _pairs;
     private static int _next;
     private static volatile bool _stop;
+    private static volatile bool _quit;   // second Ctrl+C: engines are killed, so failures after this are not the engines' fault
+    private static readonly object Gate = new();   // cool-down: guards the five fields below
+    private static int _active, _idle;             // slots still working, slots waiting at the gate
+    private static DateTime _windowEnd, _restEnd;   // UTC; end of the current work window, end of the current rest
+    private static bool _resting, _drainLogged;
     private static SprtState _final = SprtState.Continue;
     private static StreamWriter _log = null;
     private static readonly Stopwatch _clock = new();
     private static int _planned;   // pairs this test plays: the lesser of MaxPairs and the openings count
     private static int _discarded, _consecutiveFailures;
-    private static string _abort;  // set when the run stops because pairs keep failing
+    private static string _abort;  // set when the run stops because games keep failing
     private const int MaxConsecutiveFailures = 10;
     private static TestState _state;
     private static string _statePath;
-    private static bool[] _done;     // scored openings, indexed like the shuffled pool
-    private static long _resumed;    // pairs already scored when this run started
+    private static double[] _score;  // candidate score per game, NaN = not played. Game g is opening g / 2, even g = candidate White
+    private static long _gamesDone, _gamesResumed;
     private static double _priorSeconds;
 
     public static int Run(SprtConfig c, SprtPaths p)
@@ -43,15 +48,22 @@ internal static class Referee
         _planned = openings.Length;
         _state = state;
         _statePath = p.StateFile;
-        Array.Copy(state.Ptn, Ptn, Ptn.Length);
-        _win = state.Win;
-        _draw = state.Draw;
-        _loss = state.Loss;
-        _done = new bool[openings.Length];
-        foreach (var i in state.Done)
-            if (i >= 0 && i < _done.Length) _done[i] = true;
-        _pairs = _done.Count(d => d);
-        _resumed = _pairs;
+        _score = new double[openings.Length * 2];
+        Array.Fill(_score, double.NaN);
+        for (int k = 0; k < state.Games.Length; k++)
+            if (state.Games[k] >= 0 && state.Games[k] < _score.Length) _score[state.Games[k]] = state.Scores[k];
+        for (int g = 0; g < _score.Length; g++)
+        {
+            if (double.IsNaN(_score[g])) continue;
+            _gamesDone++;
+            Count(_score[g]);
+            if (g % 2 == 0 && !double.IsNaN(_score[g + 1]))
+            {
+                Ptn[(int)Math.Round((_score[g] + _score[g + 1]) * 2)]++;
+                _pairs++;
+            }
+        }
+        _gamesResumed = _gamesDone;
         _priorSeconds = state.TotalSeconds;
         _clock.Restart();
         using var log = new StreamWriter(p.LogFile, true) { AutoFlush = true };
@@ -63,28 +75,34 @@ internal static class Referee
             {
                 e.Cancel = true;
                 _stop = true;
-                Both("Stopping after the openings in progress. Progress is saved. Press Ctrl+C again to quit at once.");
+                Both("Stopping after the games in progress. Progress is saved. Press Ctrl+C again to quit at once.");
             }
             else
             {
-                Log("Quit at once: engines killed, openings in progress will be replayed on the next run.");
+                _quit = true;
+                Log("Quit at once: engines killed, games in progress will be replayed on the next run.");
                 PlayerProc.KillAll();   // e.Cancel stays false, so the tool ends
             }
         };
         Console.CancelKeyPress += onCancel;
 
         Log($"--- Run started {DateTime.Now:yyyy-MM-dd HH:mm:ss} ---");
-        Both($"SPRT H0 elo0={c.Elo0}, H1 elo1={c.Elo1}, alpha={c.Alpha}, beta={c.Beta}; depth {c.Depth}; {openings.Length:N0} openings (shuffled, seed {c.OpeningShuffleSeed}); {c.Concurrency} openings at a time, 2 games each = {c.Concurrency * 4} engine processes");
-        Both(_resumed > 0
-            ? $"Resuming {Path.GetFileName(p.StateFile)}: {_resumed:N0} of {_planned:N0} pairs already played in {Progress.Clock(TimeSpan.FromSeconds(_priorSeconds))}."
-            : $"Progress is saved in {Path.GetFileName(p.StateFile)} after every opening.");
-        Both($"Status is printed after every opening (2 games). ETA is for the remaining {_planned - _resumed:N0} pairs, so it is an upper bound; SPRT may stop earlier.");
+        Both($"SPRT H0 elo0={c.Elo0}, H1 elo1={c.Elo1}, alpha={c.Alpha}, beta={c.Beta}; depth {c.Depth}; {openings.Length:N0} openings (shuffled, seed {c.OpeningShuffleSeed}), each played twice with colours swapped; {c.Concurrency} games at a time = {c.Concurrency * 2} engine processes; no verdict before {c.MinPairs:N0} pairs");
+        Both(_gamesResumed > 0
+            ? $"Resuming {Path.GetFileName(p.StateFile)}: {_pairs:N0} pairs and {_gamesDone:N0} games already played in {Progress.Clock(TimeSpan.FromSeconds(_priorSeconds))}."
+            : $"Progress is saved in {Path.GetFileName(p.StateFile)} after every game.");
+        Both($"Status is printed after every pair (2 games). ETA is for the remaining {_score.Length - _gamesResumed:N0} games, so it is an upper bound; SPRT may stop earlier.");
+        bool cooling = c.WorkMinutes > 0 && c.SleepMinutes > 0;
+        if (cooling) Both($"Cool-down: new games start for {c.WorkMinutes} min, then the games in progress finish and the tool rests {c.SleepMinutes} min. The ETA includes the rests.");
         if (openings.Length < c.MaxPairs)
             Both($"Warning: only {openings.Length:N0} openings available, fewer than MaxPairs ({c.MaxPairs:N0}). The test stops when they run out and may be inconclusive. No opening is repeated.");
 
+        int slots = Math.Max(1, c.Concurrency);
+        _active = slots;
+        _windowEnd = DateTime.UtcNow + TimeSpan.FromMinutes(c.WorkMinutes);
         try
         {
-            var tasks = Enumerable.Range(0, Math.Max(1, c.Concurrency))
+            var tasks = Enumerable.Range(0, slots)
                 .Select(slot => Task.Factory.StartNew(() => Slot(slot, c, p, openings), TaskCreationOptions.LongRunning))
                 .ToArray();
             Task.WaitAll(tasks);
@@ -98,7 +116,7 @@ internal static class Referee
         PrintStatus(c);
         if (_abort != null) Both(_abort);
         Both(Verdict(_final));
-        if (_discarded > 0) Both($"Discarded pairs (failed, not scored): {_discarded:N0}. They are played again on the next run.");
+        if (_discarded > 0) Both($"Discarded games (desync or setup error, not scored): {_discarded:N0}. They are retried on the next run, but a desync repeats every time, so check the log. Crashes and timeouts are scored as a loss for the engine that was moving.");
         Both($"Finished in {Progress.Clock(_clock.Elapsed)} (total {Progress.Clock(TimeSpan.FromSeconds(_priorSeconds) + _clock.Elapsed)})");
         return ExitCode(_final);
     }
@@ -132,9 +150,11 @@ internal static class Referee
             return Menu.Confirm("Delete the saved progress and start this test from the beginning?") ? fresh : null;
         }
 
-        if (saved.FinalState != SprtState.Continue || saved.Done.Length >= openings.Length)
+        var finished = saved.Games.ToHashSet();
+        int savedPairs = finished.Count(g => g % 2 == 0 && finished.Contains(g + 1));
+        if (saved.FinalState != SprtState.Continue || savedPairs >= openings.Length)
         {
-            Console.WriteLine($"This test is already finished after {saved.Done.Length:N0} pairs, W-D-L {saved.Win}-{saved.Draw}-{saved.Loss}: {Verdict(saved.FinalState)}");
+            Console.WriteLine($"This test is already finished after {savedPairs:N0} pairs: {Verdict(saved.FinalState)}");
             if (Menu.Confirm("Start it again from the beginning?")) return fresh;
             exit = ExitCode(saved.FinalState);
             return null;
@@ -146,7 +166,7 @@ internal static class Referee
     private static string SettingsKey(SprtConfig c, short[][] openings)
     {
         var pool = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(string.Join(';', openings.Select(o => string.Join(' ', o)))))).Substring(0, 16);
-        return FormattableString.Invariant($"depth={c.Depth};maxPlies={c.MaxPlies};elo0={c.Elo0};elo1={c.Elo1};alpha={c.Alpha};beta={c.Beta};adjScore={c.AdjudicateScore};adjPlies={c.AdjudicatePlies};openings={openings.Length}:{pool}");
+        return FormattableString.Invariant($"v2;depth={c.Depth};maxPlies={c.MaxPlies};elo0={c.Elo0};elo1={c.Elo1};alpha={c.Alpha};beta={c.Beta};adjScore={c.AdjudicateScore};adjPlies={c.AdjudicatePlies};openings={openings.Length}:{pool}");
     }
 
     // Names, sizes and times of the engine files. Rebuilding or redeploying baseline or candidate between runs changes it.
@@ -173,11 +193,9 @@ internal static class Referee
     {
         try
         {
-            _state.Ptn = (long[])Ptn.Clone();
-            _state.Win = _win;
-            _state.Draw = _draw;
-            _state.Loss = _loss;
-            _state.Done = Enumerable.Range(0, _done.Length).Where(i => _done[i]).ToArray();
+            var played = Enumerable.Range(0, _score.Length).Where(g => !double.IsNaN(_score[g])).ToArray();
+            _state.Games = played;
+            _state.Scores = played.Select(g => _score[g]).ToArray();
             _state.Final = _final.ToString();
             _state.TotalSeconds = _priorSeconds + _clock.Elapsed.TotalSeconds;
             var temp = $"{_statePath}.tmp";
@@ -190,63 +208,135 @@ internal static class Referee
         }
     }
 
+    // Cool-down gate, passed before every game. After WorkMinutes no slot starts a new game. Each slot waits here until the
+    // games in progress are finished, then the last one rests SleepMinutes and a new work window starts.
+    // Games are fixed depth, so rests change the run time, not the result. Returns false when the run is stopping.
+    private static bool WaitForWindow(SprtConfig c)
+    {
+        if (c.WorkMinutes <= 0 || c.SleepMinutes <= 0) return !_stop;
+        lock (Gate)
+        {
+            _idle++;
+            try
+            {
+                while (!_stop)
+                {
+                    var now = DateTime.UtcNow;
+                    if (now < _windowEnd || Volatile.Read(ref _next) >= _score.Length) return true;   // nothing left to rest for
+                    if (!_drainLogged)
+                    {
+                        _drainLogged = true;
+                        Both("Cooling: no new games, waiting for the games in progress to finish");
+                    }
+                    if (_resting)
+                    {
+                        if (now >= _restEnd)
+                        {
+                            _resting = false;
+                            _drainLogged = false;
+                            _windowEnd = now + TimeSpan.FromMinutes(c.WorkMinutes);
+                            Both("Cooling over: games start again");
+                            Monitor.PulseAll(Gate);
+                            return true;
+                        }
+                    }
+                    else if (_idle >= _active)
+                    {
+                        _resting = true;
+                        _restEnd = now + TimeSpan.FromMinutes(c.SleepMinutes);
+                        Both($"Cooling: all games finished, resting until {DateTime.Now.AddMinutes(c.SleepMinutes):HH:mm:ss}");
+                    }
+                    Monitor.Wait(Gate, 250);
+                }
+                return false;
+            }
+            finally { _idle--; }
+        }
+    }
+
+    // A slot that is done must not be waited for at the gate.
+    private static void LeaveGate()
+    {
+        lock (Gate)
+        {
+            _active--;
+            Monitor.PulseAll(Gate);
+        }
+    }
+
     // The menu can run the test more than once in the same process, so every run starts from zero.
     private static void ResetState()
     {
         Array.Clear(Ptn);
         _win = _draw = _loss = _pairs = 0;
+        _gamesDone = _gamesResumed = 0;
         _next = 0;
         _stop = false;
+        _quit = false;
+        _resting = _drainLogged = false;
+        _idle = 0;
         _final = SprtState.Continue;
         _discarded = _consecutiveFailures = 0;
         _abort = null;
     }
 
+    // The queue holds two games per opening, candidate White then candidate Black, next to each other.
+    // Each slot plays one game at a time, so Concurrency games run at once.
     private static void Slot(int slot, SprtConfig c, SprtPaths p, short[][] openings)
     {
         var timeout = TimeSpan.FromSeconds(c.ReplyTimeoutSeconds);
-        while (!_stop)
+        try
         {
-            int i = Interlocked.Increment(ref _next) - 1;
-            if (i >= openings.Length) break;
-            if (_done[i]) continue;   // scored in an earlier run
-            Log($"opening {i}: started");
-            // Both games of one opening run at the same time: candidate as White and as Black.
-            var asWhite = Task.Factory.StartNew(() => PlayFreshGame(slot, c, p, timeout, openings[i], candidateWhite: true), TaskCreationOptions.LongRunning);
-            var asBlack = Task.Factory.StartNew(() => PlayFreshGame(slot, c, p, timeout, openings[i], candidateWhite: false), TaskCreationOptions.LongRunning);
-            try
+            while (WaitForWindow(c))
             {
-                Task.WaitAll(asWhite, asBlack);   // wait for both, so no engine is left running after a failure
-                Record(c, i, asWhite.Result, asBlack.Result);
+                int g = Interlocked.Increment(ref _next) - 1;
+                if (g >= _score.Length) break;
+                if (!double.IsNaN(_score[g])) continue;   // played in an earlier run
+                int opening = g / 2;
+                bool candidateWhite = g % 2 == 0;
+                Log($"game {g} (opening {opening}, candidate {(candidateWhite ? "White" : "Black")}): started");
+                try
+                {
+                    Record(c, g, PlayFreshGame(slot, c, p, timeout, openings[opening], candidateWhite));
+                }
+                catch (Exception e)
+                {
+                    Discard(g, e);
+                }
             }
-            catch (Exception e)
-            {
-                Discard(i, e is AggregateException ae ? ae.InnerException ?? ae : e);
-            }
+        }
+        finally
+        {
+            LeaveGate();
         }
     }
 
-    // A failed pair is logged and not scored. Failures in a row mean the engines or setup are broken, so stop.
-    private static void Discard(int opening, Exception e)
+    // A game that cannot be attributed to one engine (desync, setup, protocol error) is logged and not scored.
+    private static void Discard(int game, Exception e)
     {
         lock (Sync)
         {
             _discarded++;
-            Log($"opening {opening}: DISCARDED {e.GetType().Name}: {e.Message}");
-            if (++_consecutiveFailures >= MaxConsecutiveFailures && _final == SprtState.Continue && _abort == null)
-            {
-                _abort = $"Stopped: {MaxConsecutiveFailures} pairs in a row failed. Last error: {e.Message}";
-                _stop = true;
-            }
+            Log($"game {game}: DISCARDED {e.GetType().Name}: {e.Message}");
+            NoteFailure(e.Message);
+        }
+    }
+
+    // Failures in a row (discarded games and forfeits) mean the engines or the machine are broken, so stop. Call under Sync.
+    private static void NoteFailure(string reason)
+    {
+        if (++_consecutiveFailures >= MaxConsecutiveFailures && _final == SprtState.Continue && _abort == null)
+        {
+            _abort = $"Stopped: {MaxConsecutiveFailures} games in a row failed or forfeited. Last error: {reason}";
+            _stop = true;
         }
     }
 
     // Every game starts new engine processes, so no history or move-ordering state carries over between games.
     private static GameOutcome PlayFreshGame(int slot, SprtConfig c, SprtPaths p, TimeSpan timeout, short[] opening, bool candidateWhite)
     {
-        string colour = candidateWhite ? "w" : "b";
-        using var cand = new PlayerProc($"cand{slot}{colour}", p.CandidateDir, c.ExeName, timeout);
-        using var baseline = new PlayerProc($"base{slot}{colour}", p.BaselineDir, c.ExeName, timeout);
+        using var cand = new PlayerProc($"cand{slot}", p.CandidateDir, c.ExeName, timeout);
+        using var baseline = new PlayerProc($"base{slot}", p.BaselineDir, c.ExeName, timeout);
         cand.WaitReady();       // both engines start up together; the waits overlap
         baseline.WaitReady();
         try
@@ -280,7 +370,16 @@ internal static class Referee
         {
             var mover = whiteToMove ? white : black;
             var other = whiteToMove ? black : white;
-            var reply = mover.Ask($"GO {c.Depth}");
+            string[] reply;
+            try
+            {
+                reply = mover.Ask($"GO {c.Depth}");
+            }
+            catch (Exception e) when (!_quit)
+            {
+                // Timeout, crash or @@ERR while searching: the side to move forfeits. Desyncs further down are blamed on nobody.
+                return new GameOutcome(whiteToMove ? 0.0 : 1.0, $"forfeit {mover.Name}: {e.GetType().Name} {e.Message}", ply, moves.ToString(), Forfeit: true);
+            }
 
             if (reply[0] == "END")
             {
@@ -300,7 +399,7 @@ internal static class Referee
             moves.Append(reply[4]).Append(' ');
 
             int whiteValue = whiteToMove ? value : -value;
-            int sign = c.AdjudicatePlies > 0 && Math.Abs(whiteValue) >= c.AdjudicateScore ? Math.Sign(whiteValue) : 0;
+            int sign = c.AdjudicatePlies > 0 && c.AdjudicateScore > 0 && Math.Abs(whiteValue) >= c.AdjudicateScore ? Math.Sign(whiteValue) : 0;
             streak = sign == 0 ? 0 : sign == streakSign ? streak + 1 : 1;
             streakSign = sign;
             if (sign != 0 && streak >= c.AdjudicatePlies)
@@ -311,41 +410,51 @@ internal static class Referee
         return new GameOutcome(0.5, "max plies", c.MaxPlies, moves.ToString());
     }
 
-    private static void Record(SprtConfig c, int opening, GameOutcome g1, GameOutcome g2)
+    private static void Record(SprtConfig c, int game, GameOutcome outcome)
     {
-        double s1 = g1.WhiteScore;          // candidate as White
-        double s2 = 1.0 - g2.WhiteScore;    // candidate as Black
+        bool candidateWhite = game % 2 == 0;
+        double s = candidateWhite ? outcome.WhiteScore : 1.0 - outcome.WhiteScore;   // candidate score
         lock (Sync)
         {
-            _consecutiveFailures = 0;
-            if (_final != SprtState.Continue) return;   // decision already made, ignore pairs that finished late
-            _log.WriteLine($"opening {opening}: cand-white {s1} ({g1.Reason}, {g1.Plies} plies) | cand-black {s2} ({g2.Reason}, {g2.Plies} plies)");
-            _log.WriteLine($"  W: {g1.Moves}");
-            _log.WriteLine($"  B: {g2.Moves}");
+            if (outcome.Forfeit) NoteFailure(outcome.Reason); else _consecutiveFailures = 0;
+            if (_final != SprtState.Continue) return;   // decision already made, ignore games that finished late
+            Log($"game {game} (opening {game / 2}, candidate {(candidateWhite ? "White" : "Black")}): candidate {s} ({outcome.Reason}, {outcome.Plies} plies)");
+            Log($"  {outcome.Moves}");
 
-            Ptn[(int)Math.Round((s1 + s2) * 2)]++;
-            foreach (var s in new[] { s1, s2 })
+            _score[game] = s;
+            _gamesDone++;
+            Count(s);
+
+            // A pair is scored when both games of the opening are finished, whatever order they ended in.
+            double partner = _score[game ^ 1];
+            bool pairDone = !double.IsNaN(partner);
+            if (pairDone)
             {
-                if (s == 1.0) _win++; else if (s == 0.0) _loss++; else _draw++;
+                Ptn[(int)Math.Round((s + partner) * 2)]++;
+                _pairs++;
+                var (_, _, _, state) = Sprt.Evaluate(Ptn, c.Elo0, c.Elo1, c.Alpha, c.Beta);
+                bool decided = state != SprtState.Continue && _pairs >= c.MinPairs;
+                if (decided || _pairs >= _planned) { _final = decided ? state : SprtState.Continue; _stop = true; }
             }
-            _pairs++;
-            _done[opening] = true;
-
-            var (_, _, _, state) = Sprt.Evaluate(Ptn, c.Elo0, c.Elo1, c.Alpha, c.Beta);
-            if (state != SprtState.Continue || _pairs >= _planned) { _final = state; _stop = true; }
             Save();
-            PrintStatus(c);
+            if (pairDone) PrintStatus(c);
         }
+    }
+
+    private static void Count(double score)
+    {
+        if (score == 1.0) _win++; else if (score == 0.0) _loss++; else _draw++;
     }
 
     private static void PrintStatus(SprtConfig c)
     {
         var (llr, lower, upper, _) = Sprt.Evaluate(Ptn, c.Elo0, c.Elo1, c.Alpha, c.Beta);
         var (elo, err) = Sprt.Estimate(Ptn);
-        double fraction = _planned > 0 ? (double)_pairs / _planned : 0;
-        long runTotal = _planned - _resumed;
-        double runFraction = runTotal > 0 ? (double)(_pairs - _resumed) / runTotal : 0;   // elapsed time covers this run only
-        Both($"[{Progress.Clock(_clock.Elapsed)}] {_pairs:N0} of {_planned:N0} pairs ({100 * fraction:F1}%) | ETA {Progress.Remaining(runFraction, _clock.Elapsed)}");
+        long total = _score.Length;
+        double fraction = total > 0 ? (double)_gamesDone / total : 0;
+        long runTotal = total - _gamesResumed;
+        double runFraction = runTotal > 0 ? (double)(_gamesDone - _gamesResumed) / runTotal : 0;   // elapsed time covers this run only
+        Both($"[{Progress.Clock(_clock.Elapsed)}] {_pairs:N0} of {_planned:N0} pairs, {_gamesDone:N0} of {total:N0} games ({100 * fraction:F1}%) | ETA {Progress.Remaining(runFraction, _clock.Elapsed)}");
         Both($"W-D-L {_win}-{_draw}-{_loss} | ptnml [{string.Join(", ", Ptn)}] | LLR {llr:F2} [{lower:F2}, {upper:F2}] | Elo {elo:F1} +/- {err:F1}");
     }
 

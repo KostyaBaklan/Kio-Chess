@@ -12,12 +12,13 @@ internal sealed class SprtConfig
     public string PgnDir { get; set; } = "pgn";
     public string OpeningsDir { get; set; } = "openings";   // file name is openings_<OpeningMinElo>_<OpeningPlies>.txt
     public string LogDir { get; set; } = "logs";   // file name is built from Elo0, Elo1, Depth, MaxPairs and MaxPlies
-    public string StateDir { get; set; } = "state";   // saved progress, file name is Test_<Depth>_<Concurrency>_<MaxPairs>_<MaxPlies>_elo0-<Elo0>_elo1-<Elo1>.json
+    public string StateDir { get; set; } = "state";   // saved progress, file name is Test_<Depth>_<MaxPairs>_<MaxPlies>_elo0-<Elo0>_elo1-<Elo1>.json
     public string GamesDbFile { get; set; } = "C:/Dev/ChessDB/games.db";   // read-only; popularity source for the openings sort
     public int OpeningCount { get; set; } = 100000;   // target; the build keeps every distinct opening and warns if it finds fewer
     public int OpeningPlies { get; set; } = 6;         // fixed length of every opening, in plies
     public int OpeningMinElo { get; set; } = 2600;
     public int OpeningMaxAbsEval { get; set; } = 120;
+    public int OpeningSearchDepth { get; set; } = 2;   // plies searched (with quiescence) to judge an opening; 0 = static evaluation only
     public int OpeningShuffleSeed { get; set; } = 12345;   // orders the openings pool; same seed, same order
     public int Depth { get; set; } = 6;
     public int Concurrency { get; set; } = 4;
@@ -26,10 +27,13 @@ internal sealed class SprtConfig
     public double Alpha { get; set; } = 0.05;
     public double Beta { get; set; } = 0.05;
     public int MaxPairs { get; set; } = 10000;
+    public int MinPairs { get; set; } = 100;   // no verdict before this many pairs, the variance estimate is too noisy earlier
     public int MaxPlies { get; set; } = 300;
     public int AdjudicateScore { get; set; } = 1000;   // centipawns, side-to-move score; 0 disables
     public int AdjudicatePlies { get; set; } = 6;      // consecutive plies above the score; 0 disables
-    public int ReplyTimeoutSeconds { get; set; } = 300;
+    public int ReplyTimeoutSeconds { get; set; } = 900;
+    public double WorkMinutes { get; set; } = 9;    // cool-down: new games start for this long, then the games in progress finish and the tool rests SleepMinutes. 0 in either disables it
+    public double SleepMinutes { get; set; } = 1;   // decimals are fine, for example 0.75
 }
 
 // Resolves every configured path. Paths must be relative, so nothing depends on the current directory.
@@ -55,7 +59,7 @@ internal sealed class SprtPaths
         LogFile = Path.Combine(Resolve(WorkingDirectory, c.LogDir, nameof(c.LogDir)),
                                $"sprt_elo0-{Tag(c.Elo0)}_elo1-{Tag(c.Elo1)}_depth{c.Depth}_pairs{c.MaxPairs}_plies{c.MaxPlies}.log");
         StateFile = Path.Combine(Resolve(WorkingDirectory, c.StateDir, nameof(c.StateDir)),
-                                 $"Test_{c.Depth}_{c.Concurrency}_{c.MaxPairs}_{c.MaxPlies}_elo0-{Tag(c.Elo0)}_elo1-{Tag(c.Elo1)}.json");
+                                 $"Test_{c.Depth}_{c.MaxPairs}_{c.MaxPlies}_elo0-{Tag(c.Elo0)}_elo1-{Tag(c.Elo1)}.json");
         GamesDbFile = ResolveStatic(c.GamesDbFile, nameof(c.GamesDbFile));
     }
 

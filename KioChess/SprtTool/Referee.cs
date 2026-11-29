@@ -1,5 +1,7 @@
 using System.Diagnostics;
+using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 
 namespace SprtTool;
 
@@ -13,10 +15,15 @@ internal static class Referee
     private static SprtState _final = SprtState.Continue;
     private static StreamWriter _log = null;
     private static readonly Stopwatch _clock = new();
-    private static int _planned;   // pairs this run can play: the lesser of MaxPairs and the openings count
+    private static int _planned;   // pairs this test plays: the lesser of MaxPairs and the openings count
     private static int _discarded, _consecutiveFailures;
     private static string _abort;  // set when the run stops because pairs keep failing
     private const int MaxConsecutiveFailures = 10;
+    private static TestState _state;
+    private static string _statePath;
+    private static bool[] _done;     // scored openings, indexed like the shuffled pool
+    private static long _resumed;    // pairs already scored when this run started
+    private static double _priorSeconds;
 
     public static int Run(SprtConfig c, SprtPaths p)
     {
@@ -28,17 +35,50 @@ internal static class Referee
             .ToArray();
         var openings = all.Take(c.MaxPairs).ToArray();
         new Random(c.OpeningShuffleSeed).Shuffle(openings);
+
+        var state = OpenState(c, p, openings, out int declinedExit);
+        if (state == null) return declinedExit;
+
         ResetState();
         _planned = openings.Length;
+        _state = state;
+        _statePath = p.StateFile;
+        Array.Copy(state.Ptn, Ptn, Ptn.Length);
+        _win = state.Win;
+        _draw = state.Draw;
+        _loss = state.Loss;
+        _done = new bool[openings.Length];
+        foreach (var i in state.Done)
+            if (i >= 0 && i < _done.Length) _done[i] = true;
+        _pairs = _done.Count(d => d);
+        _resumed = _pairs;
+        _priorSeconds = state.TotalSeconds;
         _clock.Restart();
         using var log = new StreamWriter(p.LogFile, true) { AutoFlush = true };
         _log = log;
-        ConsoleCancelEventHandler onCancel = (_, e) => { e.Cancel = true; _stop = true; Both("Stopping after the current pairs..."); };
+        int presses = 0;
+        ConsoleCancelEventHandler onCancel = (_, e) =>
+        {
+            if (Interlocked.Increment(ref presses) == 1)
+            {
+                e.Cancel = true;
+                _stop = true;
+                Both("Stopping after the openings in progress. Progress is saved. Press Ctrl+C again to quit at once.");
+            }
+            else
+            {
+                Log("Quit at once: engines killed, openings in progress will be replayed on the next run.");
+                PlayerProc.KillAll();   // e.Cancel stays false, so the tool ends
+            }
+        };
         Console.CancelKeyPress += onCancel;
 
         Log($"--- Run started {DateTime.Now:yyyy-MM-dd HH:mm:ss} ---");
         Both($"SPRT H0 elo0={c.Elo0}, H1 elo1={c.Elo1}, alpha={c.Alpha}, beta={c.Beta}; depth {c.Depth}; {openings.Length:N0} openings (shuffled, seed {c.OpeningShuffleSeed}); {c.Concurrency} openings at a time, 2 games each = {c.Concurrency * 4} engine processes");
-        Both($"Status is printed after every opening (2 games). ETA assumes all {_planned:N0} planned pairs, so it is an upper bound; SPRT may stop earlier.");
+        Both(_resumed > 0
+            ? $"Resuming {Path.GetFileName(p.StateFile)}: {_resumed:N0} of {_planned:N0} pairs already played in {Progress.Clock(TimeSpan.FromSeconds(_priorSeconds))}."
+            : $"Progress is saved in {Path.GetFileName(p.StateFile)} after every opening.");
+        Both($"Status is printed after every opening (2 games). ETA is for the remaining {_planned - _resumed:N0} pairs, so it is an upper bound; SPRT may stop earlier.");
         if (openings.Length < c.MaxPairs)
             Both($"Warning: only {openings.Length:N0} openings available, fewer than MaxPairs ({c.MaxPairs:N0}). The test stops when they run out and may be inconclusive. No opening is repeated.");
 
@@ -54,18 +94,100 @@ internal static class Referee
             Console.CancelKeyPress -= onCancel;
         }
 
+        lock (Sync) Save();   // also stores the play time of this run
         PrintStatus(c);
         if (_abort != null) Both(_abort);
-        string verdict = _final switch
+        Both(Verdict(_final));
+        if (_discarded > 0) Both($"Discarded pairs (failed, not scored): {_discarded:N0}. They are played again on the next run.");
+        Both($"Finished in {Progress.Clock(_clock.Elapsed)} (total {Progress.Clock(TimeSpan.FromSeconds(_priorSeconds) + _clock.Elapsed)})");
+        return ExitCode(_final);
+    }
+
+    private static string Verdict(SprtState state) => state switch
+    {
+        SprtState.AcceptH1 => "H1 accepted: candidate is stronger. Promote it.",
+        SprtState.AcceptH0 => "H0 accepted: no gain. Reject it.",
+        _ => "Inconclusive (pair cap or stopped). Treat as neutral."
+    };
+
+    private static int ExitCode(SprtState state) => state == SprtState.AcceptH1 ? 0 : state == SprtState.AcceptH0 ? 1 : 2;
+
+    // Returns the saved progress when it matches this test, a fresh state when there is none or the user restarts,
+    // and null when the user keeps the saved progress untouched (exit is then the code to return).
+    private static TestState OpenState(SprtConfig c, SprtPaths p, short[][] openings, out int exit)
+    {
+        exit = 2;
+        var fresh = new TestState { Settings = SettingsKey(c, openings), Builds = BuildsKey(p) };
+        var saved = TestState.Load(p.StateFile, out bool unreadable);
+        if (saved == null && !unreadable) return fresh;
+
+        string problem = unreadable ? "The saved progress file cannot be read."
+            : saved.Settings != fresh.Settings ? "The settings or the openings changed since the progress was saved (Depth, MaxPlies, Elo0, Elo1, Alpha, Beta, adjudication, openings file or MaxPairs)."
+            : saved.Builds != fresh.Builds ? "The baseline or candidate files changed since the progress was saved."
+            : null;
+        if (problem != null)
         {
-            SprtState.AcceptH1 => "H1 accepted: candidate is stronger. Promote it.",
-            SprtState.AcceptH0 => "H0 accepted: no gain. Reject it.",
-            _ => "Inconclusive (pair cap or stopped). Treat as neutral."
-        };
-        Both(verdict);
-        if (_discarded > 0) Both($"Discarded pairs (failed, not scored): {_discarded:N0}. Details are in the log.");
-        Both($"Finished in {Progress.Clock(_clock.Elapsed)}");
-        return _final == SprtState.AcceptH1 ? 0 : _final == SprtState.AcceptH0 ? 1 : 2;
+            Console.WriteLine(problem);
+            Console.WriteLine($"Saved progress: {p.StateFile}");
+            return Menu.Confirm("Delete the saved progress and start this test from the beginning?") ? fresh : null;
+        }
+
+        if (saved.FinalState != SprtState.Continue || saved.Done.Length >= openings.Length)
+        {
+            Console.WriteLine($"This test is already finished after {saved.Done.Length:N0} pairs, W-D-L {saved.Win}-{saved.Draw}-{saved.Loss}: {Verdict(saved.FinalState)}");
+            if (Menu.Confirm("Start it again from the beginning?")) return fresh;
+            exit = ExitCode(saved.FinalState);
+            return null;
+        }
+        return saved;
+    }
+
+    // Anything that changes the meaning of the saved counts makes the progress unusable.
+    private static string SettingsKey(SprtConfig c, short[][] openings)
+    {
+        var pool = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(string.Join(';', openings.Select(o => string.Join(' ', o)))))).Substring(0, 16);
+        return FormattableString.Invariant($"depth={c.Depth};maxPlies={c.MaxPlies};elo0={c.Elo0};elo1={c.Elo1};alpha={c.Alpha};beta={c.Beta};adjScore={c.AdjudicateScore};adjPlies={c.AdjudicatePlies};openings={openings.Length}:{pool}");
+    }
+
+    // Names, sizes and times of the engine files. Rebuilding or redeploying baseline or candidate between runs changes it.
+    private static string BuildsKey(SprtPaths p)
+    {
+        var sb = new StringBuilder();
+        foreach (var dir in new[] { p.BaselineDir, p.CandidateDir })
+        {
+            var files = Directory.GetFiles(dir, "*.dll").Concat(Directory.GetFiles(dir, "*.exe")).Concat(Directory.GetFiles(dir, "*.json"));
+            var config = Path.Combine(dir, "Config");
+            if (Directory.Exists(config)) files = files.Concat(Directory.GetFiles(config, "*.json"));
+            foreach (var file in files.OrderBy(f => f, StringComparer.OrdinalIgnoreCase))
+            {
+                var info = new FileInfo(file);
+                sb.Append($"{Path.GetRelativePath(dir, file)}|{info.Length}|{info.LastWriteTimeUtc.Ticks};");
+            }
+            sb.Append('#');
+        }
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(sb.ToString()))).Substring(0, 16);
+    }
+
+    // Called under Sync. The file is replaced as a whole, so a crash never leaves half a state.
+    private static void Save()
+    {
+        try
+        {
+            _state.Ptn = (long[])Ptn.Clone();
+            _state.Win = _win;
+            _state.Draw = _draw;
+            _state.Loss = _loss;
+            _state.Done = Enumerable.Range(0, _done.Length).Where(i => _done[i]).ToArray();
+            _state.Final = _final.ToString();
+            _state.TotalSeconds = _priorSeconds + _clock.Elapsed.TotalSeconds;
+            var temp = $"{_statePath}.tmp";
+            File.WriteAllText(temp, JsonSerializer.Serialize(_state));
+            File.Move(temp, _statePath, true);
+        }
+        catch (Exception e)
+        {
+            Both($"Warning: progress could not be saved: {e.Message}");
+        }
     }
 
     // The menu can run the test more than once in the same process, so every run starts from zero.
@@ -87,6 +209,7 @@ internal static class Referee
         {
             int i = Interlocked.Increment(ref _next) - 1;
             if (i >= openings.Length) break;
+            if (_done[i]) continue;   // scored in an earlier run
             Log($"opening {i}: started");
             // Both games of one opening run at the same time: candidate as White and as Black.
             var asWhite = Task.Factory.StartNew(() => PlayFreshGame(slot, c, p, timeout, openings[i], candidateWhite: true), TaskCreationOptions.LongRunning);
@@ -206,9 +329,11 @@ internal static class Referee
                 if (s == 1.0) _win++; else if (s == 0.0) _loss++; else _draw++;
             }
             _pairs++;
+            _done[opening] = true;
 
             var (_, _, _, state) = Sprt.Evaluate(Ptn, c.Elo0, c.Elo1, c.Alpha, c.Beta);
-            if (state != SprtState.Continue || _pairs >= c.MaxPairs) { _final = state; _stop = true; }
+            if (state != SprtState.Continue || _pairs >= _planned) { _final = state; _stop = true; }
+            Save();
             PrintStatus(c);
         }
     }
@@ -218,7 +343,9 @@ internal static class Referee
         var (llr, lower, upper, _) = Sprt.Evaluate(Ptn, c.Elo0, c.Elo1, c.Alpha, c.Beta);
         var (elo, err) = Sprt.Estimate(Ptn);
         double fraction = _planned > 0 ? (double)_pairs / _planned : 0;
-        Both($"[{Progress.Clock(_clock.Elapsed)}] {_pairs:N0} of {_planned:N0} pairs ({100 * fraction:F1}%) | ETA {Progress.Remaining(fraction, _clock.Elapsed)}");
+        long runTotal = _planned - _resumed;
+        double runFraction = runTotal > 0 ? (double)(_pairs - _resumed) / runTotal : 0;   // elapsed time covers this run only
+        Both($"[{Progress.Clock(_clock.Elapsed)}] {_pairs:N0} of {_planned:N0} pairs ({100 * fraction:F1}%) | ETA {Progress.Remaining(runFraction, _clock.Elapsed)}");
         Both($"W-D-L {_win}-{_draw}-{_loss} | ptnml [{string.Join(", ", Ptn)}] | LLR {llr:F2} [{lower:F2}, {upper:F2}] | Elo {elo:F1} +/- {err:F1}");
     }
 

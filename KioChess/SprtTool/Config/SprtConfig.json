@@ -6,6 +6,7 @@
   "PgnDir": "pgn",
   "OpeningsDir": "openings",
   "LogDir": "logs",
+  "StateDir": "state",
   "GamesDbFile": "C:/Dev/ChessDB/games.db",
   "OpeningCount": 100000,
   "OpeningPlies": 6,

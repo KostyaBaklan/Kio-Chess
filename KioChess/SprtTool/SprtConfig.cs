@@ -12,6 +12,7 @@ internal sealed class SprtConfig
     public string PgnDir { get; set; } = "pgn";
     public string OpeningsDir { get; set; } = "openings";   // file name is openings_<OpeningMinElo>_<OpeningPlies>.txt
     public string LogDir { get; set; } = "logs";   // file name is built from Elo0, Elo1, Depth, MaxPairs and MaxPlies
+    public string StateDir { get; set; } = "state";   // saved progress, file name is Test_<Depth>_<Concurrency>_<MaxPairs>_<MaxPlies>_elo0-<Elo0>_elo1-<Elo1>.json
     public string GamesDbFile { get; set; } = "C:/Dev/ChessDB/games.db";   // read-only; popularity source for the openings sort
     public int OpeningCount { get; set; } = 100000;   // target; the build keeps every distinct opening and warns if it finds fewer
     public int OpeningPlies { get; set; } = 6;         // fixed length of every opening, in plies
@@ -40,6 +41,7 @@ internal sealed class SprtPaths
     public string PgnDir { get; }
     public string OpeningsFile { get; }
     public string LogFile { get; }
+    public string StateFile { get; }
     public string GamesDbFile { get; }
 
     public SprtPaths(SprtConfig c)
@@ -52,13 +54,15 @@ internal sealed class SprtPaths
                                     $"openings_{c.OpeningMinElo}_{c.OpeningPlies}.txt");
         LogFile = Path.Combine(Resolve(WorkingDirectory, c.LogDir, nameof(c.LogDir)),
                                $"sprt_elo0-{Tag(c.Elo0)}_elo1-{Tag(c.Elo1)}_depth{c.Depth}_pairs{c.MaxPairs}_plies{c.MaxPlies}.log");
+        StateFile = Path.Combine(Resolve(WorkingDirectory, c.StateDir, nameof(c.StateDir)),
+                                 $"Test_{c.Depth}_{c.Concurrency}_{c.MaxPairs}_{c.MaxPlies}_elo0-{Tag(c.Elo0)}_elo1-{Tag(c.Elo1)}.json");
         GamesDbFile = ResolveStatic(c.GamesDbFile, nameof(c.GamesDbFile));
     }
 
     public void CreateFolders()
     {
         foreach (var dir in new[] { WorkingDirectory, BaselineDir, CandidateDir, PgnDir,
-                     Path.GetDirectoryName(OpeningsFile), Path.GetDirectoryName(LogFile) })
+                     Path.GetDirectoryName(OpeningsFile), Path.GetDirectoryName(LogFile), Path.GetDirectoryName(StateFile) })
             Directory.CreateDirectory(dir);
     }
 

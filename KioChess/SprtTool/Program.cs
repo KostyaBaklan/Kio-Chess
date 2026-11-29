@@ -208,7 +208,8 @@ internal static class Menu
             return;
         }
 
-        Console.WriteLine("Press Ctrl+C to stop after the games in progress.");
+        Console.WriteLine("Press Ctrl+C to stop after the openings in progress. Progress is saved, and the next run of the same test continues from there.");
+        Console.WriteLine("Press Ctrl+C twice to quit at once; the openings in progress are replayed next time.");
         Console.WriteLine($"Log file: {p.LogFile}");
         _lastExitCode = Referee.Run(c, p);
     }
@@ -241,7 +242,7 @@ internal static class Menu
 
     private static string Rel(string path, SprtPaths p) => Path.GetRelativePath(p.WorkingDirectory, path);
 
-    private static bool Confirm(string question)
+    internal static bool Confirm(string question)
     {
         Console.Write($"{question} (y/n): ");
         return string.Equals(Console.ReadLine()?.Trim(), "y", StringComparison.OrdinalIgnoreCase);

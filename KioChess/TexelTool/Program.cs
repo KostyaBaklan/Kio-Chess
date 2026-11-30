@@ -40,7 +40,8 @@ namespace TexelTool
 
             try
             {
-                _cfg = JsonConvert.DeserializeObject<TexelConfiguration>(File.ReadAllText(@"Config\TexelConfiguration.json"));
+                _cfg = JsonConvert.DeserializeObject<TexelConfiguration>(File.ReadAllText(Path.Combine("Config", "TexelConfiguration.json")));
+                _cfg.Validate();
                 TexelDataSet.ValidationEvery = _cfg.ValidationEvery;
 
                 if (!worker)
@@ -99,10 +100,9 @@ namespace TexelTool
                     
                     Console.WriteLine($"Extracted {data.Count} positions");
 
-                    FilterByScore(data);
+                    var baseScores = FilterByScore(data);
                     Console.WriteLine($"After score filter: {data.Count} (Middle {data.PhaseIndices[0].Length}, End {data.PhaseIndices[1].Length})");
 
-                    var baseScores = ScoreAll(data);
                     k = FitK(data, baseScores);
                     Console.WriteLine($"K = {k:F8}, error = {TotalError(data, baseScores, k):F8}");
 
@@ -113,8 +113,13 @@ namespace TexelTool
                     
                     if (_cfg.DeletePgnAfterExtraction)
                     {
-                        foreach (var f in PgnFiles.Enumerate(_cfg.PgnPath)) File.Delete(f);
-                        Console.WriteLine($"Deleted PGN file(s) at {_cfg.PgnPath}");
+                        if (_extractStoppedEarly)
+                            Console.WriteLine("PGN file(s) kept: extraction stopped at MaxGames/MaxPositions before reading everything");
+                        else
+                        {
+                            foreach (var f in PgnFiles.Enumerate(_cfg.PgnPath)) File.Delete(f);
+                            Console.WriteLine($"Deleted PGN file(s) at {_cfg.PgnPath}");
+                        }
                     }
 
                     GC.Collect();
@@ -126,16 +131,17 @@ namespace TexelTool
                 Console.WriteLine($"Parameters: {parameters.Count}");
                 ReportPieceRules("start");
                 TryResume(parameters);
+                if (_resumeStepIndex > 0 && _cfg.RefitK) k = RefitK(data, k);
 
                 VerifyIncremental(data, parameters, k);
 
                 if (_cfg.WorkerCount > 1)
                 {
-                    TuneParallel(parameters, Path.GetFullPath(_cfg.DatasetFile), data, k);
+                    k = TuneParallel(parameters, Path.GetFullPath(_cfg.DatasetFile), data, k);
                 }
                 else
                 {
-                    Tune(data, parameters, k);
+                    k = Tune(data, parameters, k);
                 }
 
                 if (_cfg.RecentreTables && _cfg.TunePieceValues)
@@ -166,6 +172,7 @@ namespace TexelTool
             catch (Exception e)
             {
                 Console.WriteLine(e);
+                Environment.ExitCode = 1;
             }
             finally
             {
@@ -202,7 +209,7 @@ namespace TexelTool
 
             foreach (var game in ReadAllGames(files))
             {
-                if (games >= _cfg.MaxGames || data.Count >= _cfg.MaxPositions) break;
+                if (games >= _cfg.MaxGames || data.Count >= _cfg.MaxPositions) { _extractStoppedEarly = true; break; }
 
                 read++;
                 if (watch.ElapsedMilliseconds - lastReport >= _cfg.ProgressIntervalSeconds * 1000L)
@@ -220,8 +227,9 @@ namespace TexelTool
                 games++;
                 int made = 0;
                 int startPly = _history.GetPly();
+                _gameSeen.Clear();
                 var rng = new Random(games);
-                int nextSample = rng.Next(_cfg.SkipOpeningPlies, _cfg.SkipOpeningPliesMax);
+                int nextSample = rng.Next(_cfg.SkipOpeningPlies, _cfg.SkipOpeningPliesMax + 1);
                 try
                 {
                     var moves = game.Moves.Where(IsRealMove).Take(_cfg.MaxPliesPerGame).ToList();
@@ -232,11 +240,13 @@ namespace TexelTool
                         made++;
                         isWhite = !isWhite;
                         if (made < nextSample) continue;
-                        var hash = PositionHash.Compute(_board, _history.GetCastleRights(), isWhite, PositionHash.EnPassantFile(_history));
-                        if (data.TryMerge(hash, result)) continue;   // duplicate: nextSample unchanged, test the next ply
+                        var hash = PositionHash.ComputeFeatures(_board, _history.GetCastleRights(), _history.GetPhase());
+                        if (_gameSeen.Contains(hash)) continue;   // repetition inside this game: would count the same result twice
+                        if (data.TryMerge(hash, result)) { _gameSeen.Add(hash); continue; }   // duplicate from another game: nextSample unchanged, test the next ply
                         if (!IsQuietSample(moves, m)) continue;   // nextSample unchanged: test the next ply
                         data.Add(hash, _board, _history.GetPhase(), _history.GetCastleRights(), result);
-                        nextSample = made + rng.Next(_cfg.SampleEveryNthPosition, _cfg.SampleEveryNthPosition + _cfg.SampleJitter);
+                        _gameSeen.Add(hash);
+                        nextSample = made + rng.Next(_cfg.SampleEveryNthPosition, _cfg.SampleEveryNthPosition + _cfg.SampleJitter + 1);
                         if (data.Count >= _cfg.MaxPositions) break;
                     }
                 }
@@ -254,12 +264,44 @@ namespace TexelTool
             }
 
             Console.WriteLine($"[Extract] done: read {read}, used {games} games, positions {data.Count}, duplicates merged {data.Duplicates}, failures {failures}, {watch.Elapsed:hh\\:mm\\:ss}");
-            Console.WriteLine($"[Extract] rejected: capture {_rejects[0]}, in check {_rejects[1]}, noisy next {_rejects[2]}, next gives check {_rejects[3]}, qsearch {_rejects[4]}"); 
+            Console.WriteLine($"[Extract] rejected: capture {_rejects[0]}, in check {_rejects[1]}, noisy next {_rejects[2]}, next gives check {_rejects[3]}, qsearch {_rejects[4]}");
+            PrintGainHistogram(); 
             PrintFailures();
             return data;
         }
+        private static readonly HashSet<ulong> _gameSeen = new();
+        private static bool _extractStoppedEarly;
         private static long _probeFailures;
         private static readonly long[] _rejects = new long[5];   // capture, check, noisy next, gives check, qsearch
+        private static readonly int[] GainEdges = { 0, 5, 10, 20, 30, 50, 100, 200 };
+        private static readonly long[] _gainHist = new long[GainEdges.Length + 2];   // gain <= edge buckets, > last edge, in check
+
+        private static void CountGain(int gain)
+        {
+            int b = 0;
+            if (gain == int.MaxValue) b = GainEdges.Length + 1;
+            else
+            {
+                while (b < GainEdges.Length && gain > GainEdges[b]) b++;
+            }
+            _gainHist[b]++;
+        }
+
+        // Shows how many probed candidates each QuietMargin would keep (accepted when gain <= margin).
+        private static void PrintGainHistogram()
+        {
+            long total = _gainHist.Sum();
+            if (total == 0) return;
+            Console.WriteLine($"[Extract] qsearch gain of {total} probed candidates (QuietMargin {_cfg.QuietMargin}: accepted when gain <= margin)");
+            long cumulative = 0;
+            for (int b = 0; b < _gainHist.Length; b++)
+            {
+                cumulative += _gainHist[b];
+                string label = b < GainEdges.Length ? (b == 0 ? "0" : $"{GainEdges[b - 1] + 1}..{GainEdges[b]}") : b == GainEdges.Length ? $">{GainEdges[^1]}" : "in check";
+                string kept = b < GainEdges.Length ? $" | margin {GainEdges[b]} keeps {100.0 * cumulative / total:F1}%" : string.Empty;
+                Console.WriteLine($"[Extract]   gain {label,-9} {_gainHist[b],12} ({100.0 * _gainHist[b] / total,5:F1}%){kept}");
+            }
+        }
         private static bool IsQuietSample(List<PgnMove> moves, int m)
         {
             if (_cfg.ExcludeCaptures && moves[m].IsCapture) { _rejects[0]++; return false; }
@@ -268,7 +310,7 @@ namespace TexelTool
             {
                 var next = moves[m + 1];
                 if (_cfg.ExcludeNoisyNextMove && (next.IsCapture || next.PromotionPiece.HasValue)) { _rejects[2]++; return false; }
-                if (_cfg.ExcludeNextMoveCheck && next.Notation != null && next.Notation.Contains('+')) { _rejects[3]++; return false; }
+                if (_cfg.ExcludeNextMoveCheck && next.Notation != null && (next.Notation.Contains('+') || next.Notation.Contains('#'))) { _rejects[3]++; return false; }
             }
             if (_quiet != null)
             {
@@ -283,6 +325,7 @@ namespace TexelTool
                     }
                     throw;
                 }
+                CountGain(gain);
                 if (gain > _cfg.QuietMargin) { _rejects[4]++; return false; }
             }
             return true;
@@ -399,15 +442,41 @@ namespace TexelTool
             return scores;
         }
 
-        private static void FilterByScore(TexelDataSet data)
+        // Returns the scores of the kept positions, so the caller does not evaluate the dataset a second time.
+        private static int[] FilterByScore(TexelDataSet data)
         {
             var scores = ScoreAll(data);
             var keep = new bool[scores.Length];
-            for (int i = 0; i < scores.Length; i++) keep[i] = Math.Abs(scores[i]) <= _cfg.MaxAbsStaticScore;
+            int kept = 0;
+            for (int i = 0; i < scores.Length; i++)
+            {
+                keep[i] = Math.Abs(scores[i]) <= _cfg.MaxAbsStaticScore;
+                if (keep[i]) kept++;
+            }
             data.Keep(keep);
+
+            var filtered = new int[kept];
+            int n = 0;
+            for (int i = 0; i < scores.Length; i++) if (keep[i]) filtered[n++] = scores[i];
+            return filtered;
         }
 
-        private static double Sigmoid(int score, double k) => 1.0 / (1.0 + Math.Exp(-k * score / _cfg.SigmoidScale));
+        // Table lookup instead of Math.Exp: scores are small integers, the table is built with the same expression. Single-threaded per process.
+        private const int SigmoidRange = 8192;
+        private static readonly double[] _sigmoidTable = new double[2 * SigmoidRange + 1];
+        private static double _sigmoidK = double.NaN;
+
+        private static double SigmoidExact(int score, double k) => 1.0 / (1.0 + Math.Exp(-k * score / _cfg.SigmoidScale));
+
+        private static double Sigmoid(int score, double k)
+        {
+            if (k != _sigmoidK)
+            {
+                for (int s = -SigmoidRange; s <= SigmoidRange; s++) _sigmoidTable[s + SigmoidRange] = SigmoidExact(s, k);
+                _sigmoidK = k;
+            }
+            return (uint)(score + SigmoidRange) <= 2 * SigmoidRange ? _sigmoidTable[score + SigmoidRange] : SigmoidExact(score, k);
+        }
 
         private static double TotalError(TexelDataSet data, int[] scores, double k)
         {
@@ -868,9 +937,10 @@ namespace TexelTool
 
         #region Tuning
 
-        private static void Tune(TexelDataSet data, List<Parameter> parameters, double k)
+        private static double Tune(TexelDataSet data, List<Parameter> parameters, double k)
         {
             var phaseError = InitScores(data, k);
+            double validation = ValidationError(data, k);
 
             var watch = Stopwatch.StartNew();
             long lastReport = 0;
@@ -884,6 +954,7 @@ namespace TexelTool
                 for (int epoch = 0; epoch < _cfg.MaxEpochsPerStep; epoch++)
                 {
                     double epochStart = phaseError.Sum();
+                    var snapshot = GetValues(parameters);
                     int improvedCount = 0;
                     int done = 0;
 
@@ -901,16 +972,42 @@ namespace TexelTool
 
                     if (_useIncremental) Resync(data, k, phaseError);
                     double total = phaseError.Sum() / data.TrainCount;
-                    Console.WriteLine($"[Tune] step {step}, epoch {epoch + 1}/{_cfg.MaxEpochsPerStep} finished: improved {improvedCount}, error {total:F8}, validation {ValidationError(data, k):F8}, {watch.Elapsed:hh\\:mm\\:ss}");
+                    double validationNow = ValidationError(data, k);
+                    Console.WriteLine($"[Tune] step {step}, epoch {epoch + 1}/{_cfg.MaxEpochsPerStep} finished: improved {improvedCount}, error {total:F8}, validation {validationNow:F8}, {watch.Elapsed:hh\\:mm\\:ss}");
 
                     if (improvedCount == 0) break;
+                    if (_cfg.StopOnValidationIncrease && validationNow > validation + _cfg.ValidationTolerance)
+                    {
+                        ApplyAll(parameters, snapshot);
+                        phaseError = InitScores(data, k);
+                        Console.WriteLine($"[Tune] step {step}, epoch {epoch + 1}: validation rose {validation:F8} -> {validationNow:F8}, epoch reverted, next step");
+                        break;
+                    }
+                    validation = Math.Min(validation, validationNow);
                     Save(parameters);
                     if ((epochStart - phaseError.Sum()) / data.TrainCount < _cfg.MinEpochImprovementFor(_stepIndex)) break;
+                }
+
+                if (_cfg.RefitK && si < _cfg.StepSizes.Length - 1)
+                {
+                    k = RefitK(data, k);
+                    phaseError = InitScores(data, k);
+                    validation = ValidationError(data, k);
                 }
 
                 _stepIndex++;
                 Save(parameters);
             }
+
+            return k;
+        }
+
+        // Re-estimates K for the current parameter values on the training set.
+        private static double RefitK(TexelDataSet data, double current)
+        {
+            var fitted = FitK(data, ScoreAll(data));
+            Console.WriteLine($"[Tune] K refit {current:F6} -> {fitted:F6}");
+            return fitted;
         }
 
         private static string MirrorSquare(string square) => square[0].ToString() + (9 - (square[1] - '0'));
@@ -992,6 +1089,13 @@ namespace TexelTool
             if (lines.Length < 3 || lines[2] != ParameterSignature(parameters))
             {
                 Console.WriteLine("Checkpoint ignored: parameter list changed");
+                return;
+            }
+
+            for (int i = 0; i < values.Length; i++)
+            {
+                if (values[i] >= parameters[i].Min && values[i] <= parameters[i].Max) continue;
+                Console.WriteLine($"Checkpoint ignored: {parameters[i].Name} = {values[i]} is outside [{parameters[i].Min}, {parameters[i].Max}] (bounds changed)");
                 return;
             }
 

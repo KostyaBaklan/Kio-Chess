@@ -92,6 +92,8 @@ namespace TexelTool
                 if (parts[0] == "EXIT") break;
                 if (parts[0] != "ROUND") continue;
 
+                if (parts.Length > 4) k = double.Parse(parts[4], CultureInfo.InvariantCulture);
+
                 int step = int.Parse(parts[1]);
                 ApplyAll(parameters, ReadInts(parts[2]));
 
@@ -152,9 +154,9 @@ namespace TexelTool
             }
         }
 
-        internal static readonly int[] sourceArray = new[] { 2, 3, 4 };
+        private static readonly int[] ShieldDistances = { 2, 3, 4 };
 
-        private static void TuneParallel(List<Parameter> parameters, string datasetPath, TexelDataSet data, double k)
+        private static double TuneParallel(List<Parameter> parameters, string datasetPath, TexelDataSet data, double k)
         {
             int n = _cfg.WorkerCount;
             string workDir = Path.GetFullPath(Path.Combine(_cfg.OutputDirectory, "work"));
@@ -256,7 +258,7 @@ namespace TexelTool
 
                     for (int i = 0; i < n; i++)
                     {
-                        workers[i].Process.StandardInput.WriteLine($"ROUND\t{step}\t{valuesFile}\t{Path.Combine(workDir, $"result{i}.bin")}");
+                        workers[i].Process.StandardInput.WriteLine($"ROUND\t{step}\t{valuesFile}\t{Path.Combine(workDir, $"result{i}.bin")}\t{k.ToString("R", CultureInfo.InvariantCulture)}");
                     }
 
                     var results = new int[n][];
@@ -307,7 +309,7 @@ namespace TexelTool
                 var shieldGroups = new List<int[]>();
                 foreach (var prfx in new[] { "KingSafety.PawnShield", "KingSafety.PawnKingShield" })
                 {
-                    var group = sourceArray.Select(d => indexByName.TryGetValue($"{prfx}{d}Value", out var ix) ? ix : -1)
+                    var group = ShieldDistances.Select(d => indexByName.TryGetValue($"{prfx}{d}Value", out var ix) ? ix : -1)
                         .Where(ix => ix >= 0).ToArray();
                     if (group.Length > 1) shieldGroups.Add(group);
                 }
@@ -364,7 +366,7 @@ namespace TexelTool
                     {
                         string candidateFile = Path.Combine(workDir, $"candidate{i}.bin");
                         WriteInts(candidateFile, candidates[i]);
-                        workers[i].Process.StandardInput.WriteLine($"ROUND\t0\t{candidateFile}\t{Path.Combine(workDir, $"eval{i}.bin")}");
+                        workers[i].Process.StandardInput.WriteLine($"ROUND\t0\t{candidateFile}\t{Path.Combine(workDir, $"eval{i}.bin")}\t{k.ToString("R", CultureInfo.InvariantCulture)}");
                     }
 
                     var errors = new double[n];
@@ -381,6 +383,7 @@ namespace TexelTool
                     Console.WriteLine("WARNING: start values violate a constraint - every merge will be rejected");
 
                 double bestError = double.MaxValue;
+                double validation = ValidationError(data, k);
 
                 for (int si = 0; si < _cfg.StepSizes.Length; si++)
                 {
@@ -433,16 +436,31 @@ namespace TexelTool
                             break;
                         }
 
+                        var previous = values;
                         values = candidates[bestIndex];
-                        bestError = mergedError;
                         ApplyAll(parameters, values);
+                        double validationNow = ValidationError(data, k);
+                        Console.WriteLine($"[Tune] validation error {validationNow:F8}");
+                        if (_cfg.StopOnValidationIncrease && validationNow > validation + _cfg.ValidationTolerance)
+                        {
+                            values = previous;
+                            ApplyAll(parameters, values);
+                            Console.WriteLine($"[Tune] step {step}, epoch {epoch + 1}: validation rose {validation:F8} -> {validationNow:F8}, merge reverted, next step");
+                            break;
+                        }
+                        validation = Math.Min(validation, validationNow);
+                        bestError = mergedError;
                         Save(parameters);
-                        Console.WriteLine($"[Tune] validation error {ValidationError(data, k):F8}");
                         Console.WriteLine($"[Tune] step {step}, epoch {epoch + 1}/{_cfg.MaxEpochsPerStep} merged best {bestIndex + 1} of {n} workers: error {error:F8} -> {mergedError:F8}, {watch.Elapsed:hh\\:mm\\:ss}");
                         if (error - mergedError < _cfg.MinEpochImprovementFor(_stepIndex)) break;
                     }
 
                     ApplyAll(parameters, values);
+                    if (_cfg.RefitK && si < _cfg.StepSizes.Length - 1)
+                    {
+                        k = RefitK(data, k);
+                        validation = ValidationError(data, k);
+                    }
                     _stepIndex++;
                     Save(parameters);
                 }
@@ -450,6 +468,7 @@ namespace TexelTool
                 Console.WriteLine($"[Parallel] done, final error {bestError:F8}, {watch.Elapsed:hh\\:mm\\:ss}");
 
                 ApplyAll(parameters, values);
+                return k;
             }
             finally
             {

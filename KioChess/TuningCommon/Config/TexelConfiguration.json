@@ -11,8 +11,8 @@
     "DeletePgnAfterExtraction": false,
     "ReuseDataset": false,
     "MinElo": 2750,
-    "MinEloBlitz": 2500,
-    "MinEloRapid": 2400,
+    "MinEloBlitz": 2600,
+    "MinEloRapid": 2450,
     "MinEloClassical": 2300,
     "MinEstimatedGameSeconds": 180,
     "MaxGames": 10000000,
@@ -20,8 +20,8 @@
     "SkipOpeningPlies": 16,
     "SkipOpeningPliesMax": 25,
     "MaxPliesPerGame": 250,
-    "SampleEveryNthPosition": 7,
-    "SampleJitter": 7,
+    "SampleEveryNthPosition": 12,
+    "SampleJitter": 8,
     "ExcludeInCheck": true,
     "ExcludeCaptures": false,
     "ExcludeNextMoveCheck": true,
@@ -29,7 +29,7 @@
     "MaxAbsStaticScore": 1000,
     "ValidationEvery": 10,
     "RequireNormalTermination": true,
-    "QuietMargin": 0,
+    "QuietMargin": 10,
     "QuietProbeDepth": 6
   },
   "Optimizer": {
@@ -41,11 +41,14 @@
     "MaxEpochsPerStep": 100,
     "MinEpochImprovement": 0.0000002,
     "MinEpochImprovements": [0.000005, 0.000003, 0.000002, 0.000001, 0.0000005],
-    "StepSizes": [16, 8, 4, 2, 1 ]
+    "StepSizes": [16, 8, 4, 2, 1 ],
+    "RefitK": true,
+    "StopOnValidationIncrease": true,
+    "ValidationTolerance": 0.00001
   },
   "Tuning": {
     "UseIncrementalLinear": true,
-    "DeleteDatasetOnSuccess": true,
+    "DeleteDatasetOnSuccess": false,
     "TuneScalars": true,
     "TunePieceValues": true,
     "TunePst": true,

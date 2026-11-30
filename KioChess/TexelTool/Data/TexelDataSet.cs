@@ -29,10 +29,11 @@ namespace TexelTool
         private byte* _phasePtr;
         private byte* _castlePtr;
 
-        public ReadOnlySpan<ulong> Pieces => _pieces != null ? new ReadOnlySpan<ulong>(_pieces) : new ReadOnlySpan<ulong>(_piecePtr, _mappedCount * 12);
-        public ReadOnlySpan<byte> Phases => _phases != null ? new ReadOnlySpan<byte>(_phases) : new ReadOnlySpan<byte>(_phasePtr, _mappedCount);
-        public ReadOnlySpan<byte> Castles => _castles != null ? new ReadOnlySpan<byte>(_castles) : new ReadOnlySpan<byte>(_castlePtr, _mappedCount);
-        public ReadOnlySpan<float> Results => _results != null ? new ReadOnlySpan<float>(_results) : new ReadOnlySpan<float>(_resultPtr, _mappedCount);
+        // Arrays exist only after a copying Keep on mapped data; otherwise the lists (extraction) or the mapping (loaded file) back the spans.
+        public ReadOnlySpan<ulong> Pieces => _pieces != null ? new ReadOnlySpan<ulong>(_pieces) : _pieceList != null ? CollectionsMarshal.AsSpan(_pieceList) : new ReadOnlySpan<ulong>(_piecePtr, _mappedCount * 12);
+        public ReadOnlySpan<byte> Phases => _phases != null ? new ReadOnlySpan<byte>(_phases) : _phaseList != null ? CollectionsMarshal.AsSpan(_phaseList) : new ReadOnlySpan<byte>(_phasePtr, _mappedCount);
+        public ReadOnlySpan<byte> Castles => _castles != null ? new ReadOnlySpan<byte>(_castles) : _castleList != null ? CollectionsMarshal.AsSpan(_castleList) : new ReadOnlySpan<byte>(_castlePtr, _mappedCount);
+        public ReadOnlySpan<float> Results => _results != null ? new ReadOnlySpan<float>(_results) : _resultList != null ? CollectionsMarshal.AsSpan(_resultList) : new ReadOnlySpan<float>(_resultPtr, _mappedCount);
         public int[][] PhaseIndices { get; private set; }
 
         public static int ValidationEvery;            // 0 = disabled; every N-th block of 256 positions is held out
@@ -159,21 +160,16 @@ namespace TexelTool
             _phaseList.RemoveRange(count, _phaseList.Count - count);
             _castleList.RemoveRange(count, _castleList.Count - count);
             _resultList.RemoveRange(count, _resultList.Count - count);
-            _countList.RemoveRange(count, _countList.Count - count);
+            _countList?.RemoveRange(count, _countList.Count - count);
         }
 
+        // Averages merged results in place; the lists keep backing the spans (no second copy of the piece data).
         public void Freeze()
         {
             if (Count > int.MaxValue / 12) throw new InvalidOperationException("Dataset too large: max 178M positions");
-            _pieces = _pieceList.ToArray();
-            _phases = _phaseList.ToArray();
-            _castles = _castleList.ToArray();
-            _results = _resultList.ToArray();
-            for (int i = 0; i < _results.Length; i++) _results[i] /= _countList[i];
-            _pieceList = null;
-            _phaseList = null;
-            _castleList = null;
-            _resultList = null;
+            var results = CollectionsMarshal.AsSpan(_resultList);
+            var counts = CollectionsMarshal.AsSpan(_countList);
+            for (int i = 0; i < results.Length; i++) results[i] /= counts[i];
             _countList = null;
             _seen = null;
             BuildPhaseIndices();
@@ -183,6 +179,13 @@ namespace TexelTool
 
         public void Keep(bool[] keep)
         {
+            if (_resultList != null)
+            {
+                KeepInPlace(keep);
+                BuildPhaseIndices();
+                return;
+            }
+
             int kept = 0;
             for (int i = 0; i < keep.Length; i++) if (keep[i]) kept++;
             var pieces = new ulong[kept * 12];
@@ -209,6 +212,29 @@ namespace TexelTool
             _results = results;
             BuildPhaseIndices();
         }
+
+        private void KeepInPlace(bool[] keep)
+        {
+            var pieces = CollectionsMarshal.AsSpan(_pieceList);
+            var phases = CollectionsMarshal.AsSpan(_phaseList);
+            var castles = CollectionsMarshal.AsSpan(_castleList);
+            var results = CollectionsMarshal.AsSpan(_resultList);
+            int n = 0;
+            for (int i = 0; i < keep.Length; i++)
+            {
+                if (!keep[i]) continue;
+                if (n != i)
+                {
+                    pieces.Slice(i * 12, 12).CopyTo(pieces.Slice(n * 12, 12));
+                    phases[n] = phases[i];
+                    castles[n] = castles[i];
+                    results[n] = results[i];
+                }
+                n++;
+            }
+            Truncate(n);
+        }
+
         public void Reserve(int positions)
         {
             _pieceList.EnsureCapacity(positions * 12);

@@ -10,6 +10,7 @@ namespace TuningCommon.Data
     {
         private static readonly Dictionary<string, byte> _squares = new();
         private static readonly Dictionary<string, byte> _pieces = new();
+        private static readonly byte[,] _pieceByType = new byte[2, 6];   // [0 white, 1 black, PieceType]
 
         static TexelPgnConverter()
         {
@@ -21,6 +22,12 @@ namespace TuningCommon.Data
             for (byte i = 0; i < 12; i++)
             {
                 _pieces[i.AsEnumString()] = i;
+            }
+
+            foreach (PieceType type in Enum.GetValues<PieceType>())
+            {
+                _pieceByType[0, (int)type] = _pieces[$"White{type}"];
+                _pieceByType[1, (int)type] = _pieces[$"Black{type}"];
             }
         }
 
@@ -46,7 +53,7 @@ namespace TuningCommon.Data
             else if (!string.IsNullOrEmpty(move.TargetSquare))
             {
                 var square = _squares[move.TargetSquare.ToLower()];
-                var piece = _pieces[$"{(isWhite ? "White" : "Black")}{move.Piece}"];
+                var piece = _pieceByType[isWhite ? 0 : 1, (int)move.Piece];
 
                 moves = position.GetMoves(piece, square);
             }
@@ -68,7 +75,7 @@ namespace TuningCommon.Data
             IEnumerable<MoveBase> candidates = moves;
             if (move.PromotionPiece.HasValue)
             {
-                var promo = _pieces[$"{(isWhite ? "White" : "Black")}{move.PromotionPiece.Value}"];
+                var promo = _pieceByType[isWhite ? 0 : 1, (int)move.PromotionPiece.Value];
                 candidates = candidates.Where(m => (m is PromotionMove pm && pm.PromotionPiece == promo)
                                                 || (m is PromotionAttack pa && pa.PromotionPiece == promo));
             }

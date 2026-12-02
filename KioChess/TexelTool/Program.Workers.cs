@@ -39,7 +39,7 @@ namespace TexelTool
             {
                 int direction = t == 0 ? first : -first;
                 int candidate = original + direction * step;
-                if (candidate < p.Min || candidate > p.Max) continue;
+                if (OutsideAndWorse(p, original, candidate)) continue;
                 if (TryCandidate(p, candidate, data, k, phaseError))
                 {
                     p.LastDirection = direction;
@@ -49,6 +49,10 @@ namespace TexelTool
             if (p.Get() != original) Apply(p, original);
             return false;
         }
+        
+        // A value may sit outside [Min, Max] (e.g. after Recentre); only moves that leave the range or go further out are blocked.
+        private static bool OutsideAndWorse(Parameter p, int from, int to) =>
+            (to < p.Min && to < from) || (to > p.Max && to > from);
 
         private static void WriteInts(string path, int[] values) =>
             File.WriteAllBytes(path, MemoryMarshal.AsBytes(values.AsSpan()).ToArray());
@@ -66,7 +70,7 @@ namespace TexelTool
             {
                 var p = parameters[i];
                 int v = candidate[i];
-                if (v < p.Min || v > p.Max) failed = p.Name + " out of range";
+                if (v != current[i] && OutsideAndWorse(p, current[i], v)) failed = p.Name + " out of range";
                 else if (p.IsValid != null && (p.LinearPiece < 1 || p.LinearPiece > 4) && !p.IsValid(v)) failed = p.Name;
             }
             ApplyAll(parameters, current);

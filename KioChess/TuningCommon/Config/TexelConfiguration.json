@@ -11,9 +11,9 @@
     "DeletePgnAfterExtraction": false,
     "ReuseDataset": false,
     "MinElo": 2750,
-    "MinEloBlitz": 2600,
-    "MinEloRapid": 2450,
-    "MinEloClassical": 2300,
+    "MinEloBlitz": 2700,
+    "MinEloRapid": 2300,
+    "MinEloClassical": 2200,
     "MinEstimatedGameSeconds": 180,
     "MaxGames": 10000000,
     "MaxPositions": 50000000,
@@ -33,15 +33,15 @@
     "QuietProbeDepth": 6
   },
   "Optimizer": {
-    "WorkerCount": 6,
+    "WorkerCount": 4,
     "SigmoidScale": 400.0,
     "KFitIterations": 40,
     "KMin": 0.1,
     "KMax": 6.0,
     "MaxEpochsPerStep": 100,
     "MinEpochImprovement": 0.0000002,
-    "MinEpochImprovements": [0.000005, 0.000003, 0.000002, 0.000001, 0.0000005],
-    "StepSizes": [16, 8, 4, 2, 1 ],
+    "MinEpochImprovements": [ 0.000005, 0.000003, 0.000002, 0.000001, 0.0000005 ],
+    "StepSizes": [16, 8, 4, 2, 1],
     "RefitK": true,
     "StopOnValidationIncrease": true,
     "ValidationTolerance": 0.00001
@@ -59,24 +59,24 @@
   "Bounds": {
     "KingSafetyMaxValue": 300,
     "PassedPawnMaxValue": 150,
-    "SupportPassedPawnMaxValue": 80,
+    "SupportPassedPawnMaxValue": 110,
     "ScalarMinValue": 0,
     "ScalarMaxValue": 200,
     "PstRange": { "Min": -100, "Max": 100 },
     "PstRanges": {
-      "Pawn":   { "Min": -100, "Max": 120 },
+      "Pawn":   { "Min": -120, "Max": 120 },
       "Knight": { "Min": -80,  "Max": 80 },
       "Bishop": { "Min": -80,  "Max": 80 },
       "Rook":   { "Min": -60,  "Max": 60 },
       "Queen":  { "Min": -60,  "Max": 60 },
-      "King":   { "Min": -70,  "Max": 70 }
+      "King":   { "Min": -45,  "Max": 45 }
     },
     "PieceRanges": {
       "Knight": { "Min": 275, "Max": 425 },
       "Bishop": { "Min": 275, "Max": 425 },
-      "Rook":   { "Min": 450, "Max": 650 },
-      "Queen":  { "Min": 875, "Max": 1300 }
-    },    
+      "Rook":   { "Min": 450, "Max": 700 },
+      "Queen":  { "Min": 875, "Max": 1400 }
+    },
     "PieceAttackRanges": {
       "Knight": { "Min": 1, "Max": 3 },
       "Bishop": { "Min": 1, "Max": 3 },
@@ -89,10 +89,11 @@
       "MinBishopOverKnight": 0
     },
     "ScalarRanges": {
-      "DoubleBishopValue": { "Min": 25, "Max": 100 },
+      "DoubleBishopValue": { "Min": 25, "Max": 130 },
       "RentgenValue": { "Min": 0, "Max": 10 },
       "KnightOutpostValue": { "Min": 0, "Max": 50 },
-      "BishopOutpostValue": { "Min": 0, "Max": 30 }
+      "BishopOutpostValue": { "Min": 0, "Max": 45 },
+      "DiscoveredCheckValue": { "Min": 0, "Max": 150 }
     },
     "ScalarOrderRules": [
       { "Lower": "DiscoveredAttackValue", "Upper": "DiscoveredCheckValue" },
@@ -115,7 +116,6 @@
       "RookOnHalfOpenFileNextToKingValue": "Tiny",
       "DoubleRookOnHalfOpenFileValue": "Tiny",
       "ConnectedRooksOnFirstRankValue": "Tiny",
-
       "DoubleBishopValue": "Small",
       "BlockedPawnValue": "Small",
       "DoubledPawnValue": "Small",
@@ -130,7 +130,6 @@
       "DiscoveredCheckValue": "Tactical",
       "DiscoveredAttackValue": "Tactical",
       "AbsolutePinValue": "Tactical",
-
       "NoPawnsValue": "Large",
       "UnstoppablePassedPawnValue": "Large"
     },

@@ -131,7 +131,7 @@ namespace TexelTool
                 Console.WriteLine($"Parameters: {parameters.Count}");
                 ReportPieceRules("start");
                 TryResume(parameters);
-                if (_resumeStepIndex > 0 && _cfg.RefitK) k = RefitK(data, k);
+                if (_cfg.RefitK) k = RefitK(data, k);   // stored K belongs to the parameters used at extraction
 
                 VerifyIncremental(data, parameters, k);
 
@@ -1092,12 +1092,12 @@ namespace TexelTool
                 return;
             }
 
+            int outside = 0;
             for (int i = 0; i < values.Length; i++)
             {
-                if (values[i] >= parameters[i].Min && values[i] <= parameters[i].Max) continue;
-                Console.WriteLine($"Checkpoint ignored: {parameters[i].Name} = {values[i]} is outside [{parameters[i].Min}, {parameters[i].Max}] (bounds changed)");
-                return;
+                if (values[i] < parameters[i].Min || values[i] > parameters[i].Max) outside++;
             }
+            if (outside > 0) Console.WriteLine($"Checkpoint: {outside} value(s) outside bounds (allowed, they can only move back toward the range)");
 
             ApplyAll(parameters, values);
             _resumeStepIndex = stepIndex;
